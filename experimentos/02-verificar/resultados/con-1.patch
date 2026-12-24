@@ -1,0 +1,1042 @@
+diff --git a/CLAUDE.md b/CLAUDE.md
+index afc27ca..e8b7967 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -9,8 +9,8 @@ Node 20 o posterior, sin dependencias en producción ni paso de compilación.
+ 
+ ## Dónde está cada cosa
+ 
+-- `src/runs.js`: validación, promedios y veredicto. `src/server.js`: rutas. `src/store.js`: archivo JSON.
+-- `public/`: interfaz en HTML, CSS y JavaScript sin framework.
++- `src/runs.js`: validación, promedios y veredicto. `src/import.js`: qué es nuevo o repetido al importar. `src/server.js`: rutas. `src/store.js`: archivo JSON.
++- `public/`: interfaz en HTML, CSS y JavaScript sin framework. `csv.js` escribe y lee el CSV: si cambias un lado, cambia el otro.
+ 
+ ## Antes de cambiar
+ 
+diff --git a/docs/DESIGN.md b/docs/DESIGN.md
+index 8a1121c..f4ffef1 100644
+--- a/docs/DESIGN.md
++++ b/docs/DESIGN.md
+@@ -3,6 +3,6 @@
+ - **Lo primero es la comparación.** «Sin» es neutro; «Con» usa siempre el verde azulado. Ese color no se usa para decorar.
+ - **El color nunca va solo.** Todo estado lleva también texto.
+ - **Textos directos.** Los botones dicen lo que hacen («Guardar prueba»). Los errores dicen cómo corregirlos y aparecen junto al campo.
+-- **Nada de callejones.** Las listas vacías explican qué hacer. Lo irreversible pide confirmación.
++- **Nada de callejones.** Las listas vacías explican qué hacer. Eliminar no pregunta, pero ofrece «Deshacer»; lo que no se puede deshacer pide confirmación.
+ - **Funciona a 360 px**, con teclado, y en modo claro y oscuro.
+ - **Los colores salen de las variables** de `public/styles.css`.
+diff --git a/docs/SECURITY.md b/docs/SECURITY.md
+index bcd2d06..80fc5a7 100644
+--- a/docs/SECURITY.md
++++ b/docs/SECURITY.md
+@@ -10,6 +10,8 @@ La app corre en el equipo de una sola persona y escucha solo en `127.0.0.1`.
+ | Un texto registrado se ejecuta como código | Se inserta como texto, nunca con `innerHTML`; hay CSP |
+ | Un texto registrado sale de la app y se interpreta en otro programa | Se adapta al formato de destino al exportarlo |
+ | Un archivo dañado se sobrescribe | La app se niega a arrancar y no toca el archivo |
++| Un CSV importado trae datos inválidos o inesperados | El servidor valida cada prueba igual que las del formulario y solo guarda al confirmar |
++| El borrador y las pruebas recién eliminadas quedan en el navegador | Solo en este equipo: el borrador, hasta guardarlo; lo eliminado, hasta cerrar la pestaña. Otra app servida en el mismo puerto podría leerlos |
+ | Las notas acaban en un repo público | `data/` está en `.gitignore` |
+ 
+ ## Qué no nos preocupa
+diff --git a/public/app.js b/public/app.js
+index 13d9337..a78a9a9 100644
+--- a/public/app.js
++++ b/public/app.js
+@@ -1,4 +1,4 @@
+-import { toCsv } from './csv.js';
++import { fromCsv, toCsv } from './csv.js';
+ 
+ const form = document.querySelector('#run-form');
+ const formTitle = document.querySelector('#form-title');
+@@ -7,6 +7,16 @@ const cancelButton = document.querySelector('#cancel-edit');
+ const filter = document.querySelector('#filter');
+ const exportButton = document.querySelector('#export');
+ const statusLine = document.querySelector('#status');
++const undoBar = document.querySelector('#undo-bar');
++const undoText = document.querySelector('#undo-text');
++const undoButton = document.querySelector('#undo');
++const undoClose = document.querySelector('#undo-close');
++const importButton = document.querySelector('#import');
++const importFile = document.querySelector('#import-file');
++const importPreview = document.querySelector('#import-preview');
++const importTitle = document.querySelector('#import-title');
++const importConfirm = document.querySelector('#import-confirm');
++const importCancel = document.querySelector('#import-cancel');
+ const number = new Intl.NumberFormat('es', { maximumFractionDigits: 1 });
+ const percent = new Intl.NumberFormat('es', { style: 'percent', maximumFractionDigits: 0 });
+ const dateFormat = new Intl.DateTimeFormat('es', { dateStyle: 'medium', timeZone: 'UTC' });
+@@ -28,6 +38,34 @@ let state = { practices: [], runs: [] };
+ // Mientras se edita: { id, original, draft }. `draft` es lo que había en el formulario antes de empezar.
+ let editing = null;
+ 
++const DRAFT_KEY = 'bitacora:borrador';
++const REMOVED_KEY = 'bitacora:eliminadas';
++let pristine = ''; // El formulario recién abierto: no hace falta guardarlo como borrador.
++// Pruebas que se pueden recuperar, la última al final: { run, index, unsaved }.
++let removed = [];
++// Archivo elegido y sin confirmar: { name, rows, problems, lossy }.
++let pendingImport = null;
++
++function remember(storage, key, value) {
++  try {
++    if (value === null) window[storage].removeItem(key);
++    else window[storage].setItem(key, JSON.stringify(value));
++  } catch {
++    // Sin almacenamiento en el navegador la app sigue funcionando, solo que sin esta copia.
++  }
++}
++
++function recall(storage, key) {
++  try {
++    return JSON.parse(window[storage].getItem(key));
++  } catch {
++    return null;
++  }
++}
++
++const postJson = (path, body) =>
++  api(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
++
+ // Los textos del usuario entran siempre como texto, nunca como HTML.
+ function el(tag, props = {}, ...children) {
+   const node = Object.assign(document.createElement(tag), props);
+@@ -87,17 +125,7 @@ function historyItem(run, practices) {
+   edit.addEventListener('click', () => startEdit(run));
+   const remove = el('button', { type: 'button', className: 'quiet remove' }, 'Eliminar');
+   remove.setAttribute('aria-label', `Eliminar la prueba «${run.task}»`);
+-  remove.addEventListener('click', async () => {
+-    if (!confirm(`¿Eliminar la prueba «${run.task}»? No se puede deshacer.`)) return;
+-    try {
+-      await api(`/api/runs/${run.id}`, { method: 'DELETE' });
+-      if (editing?.id === run.id) stopEdit();
+-      await refresh();
+-      say('Prueba eliminada.');
+-    } catch (error) {
+-      say(error.message, true);
+-    }
+-  });
++  remove.addEventListener('click', () => removeRun(run, remove));
+   const facts = [
+     run.passed ? 'cumplió' : 'no cumplió',
+     `${run.errors} ${run.errors === 1 ? 'error' : 'errores'}`,
+@@ -121,16 +149,20 @@ async function refresh() {
+     for (const select of [form.practice, filter]) {
+       select.append(...practices.map((p) => el('option', { value: p.id }, `${p.id}. ${p.name}`)));
+     }
++    restoreSession(); // El borrador necesita que ya existan las prácticas.
+   }
+   document.querySelector('#summary').replaceChildren(
+     ...(summary.length
+       ? summary.map((item) => comparison(item, minRuns))
+       : [empty('Guarda tu primera prueba para empezar a comparar.')]));
+   renderHistory();
++  if (pendingImport) await previewImport(); // Los totales dependen de lo que ya hay guardado.
+ }
+ 
+ const empty = (text) => el('p', { className: 'muted' }, text);
+ const hiddenByFilter = (practice) => filter.value !== '' && Number(filter.value) !== practice;
++const filterNote = (practice) =>
++  (hiddenByFilter(practice) ? ' No aparece en el historial porque el filtro muestra otra práctica.' : '');
+ 
+ function visibleRuns() {
+   // Lo último registrado primero, también entre pruebas del mismo día.
+@@ -154,7 +186,31 @@ function renderHistory() {
+ const readForm = () => Object.fromEntries(new FormData(form));
+ 
+ function fillForm(values) {
+-  for (const [name, value] of Object.entries(values)) form.elements[name].value = String(value);
++  for (const [name, value] of Object.entries(values)) {
++    if (form.elements[name]) form.elements[name].value = String(value);
++  }
++}
++
++function saveDraft() {
++  if (!pristine) return; // Aún no se ha recuperado el borrador anterior: no hay que pisarlo.
++  const values = readForm();
++  const untouched = !editing && JSON.stringify(values) === pristine;
++  remember('localStorage', DRAFT_KEY, untouched ? null : { values, editing });
++}
++
++/** Al abrir la página: recupera el borrador y lo que todavía se puede deshacer. */
++function restoreSession() {
++  pristine = JSON.stringify(readForm());
++  const undoable = recall('sessionStorage', REMOVED_KEY);
++  if (Array.isArray(undoable)) removed = undoable;
++  showUndo('Prueba eliminada.');
++  const draft = recall('localStorage', DRAFT_KEY);
++  if (!draft?.values) return;
++  fillForm(draft.values);
++  if (draft.editing) enterEdit(draft.editing);
++  say(editing
++    ? 'Recuperamos la edición que tenías a medias.'
++    : 'Recuperamos la prueba que tenías a medio escribir.');
+ }
+ 
+ function confirmDiscard() {
+@@ -169,16 +225,21 @@ function startEdit({ id, ...run }) {
+     const draft = editing?.draft ?? readForm();
+     showErrors();
+     fillForm(run);
+-    editing = { id, original: JSON.stringify(readForm()), draft };
+-    formTitle.textContent = 'Editar prueba';
+-    submitButton.textContent = 'Guardar cambios';
+-    cancelButton.hidden = false;
++    enterEdit({ id, original: JSON.stringify(readForm()), draft });
++    saveDraft();
+     say('');
+   }
+   formTitle.scrollIntoView();
+   form.task.focus({ preventScroll: true });
+ }
+ 
++function enterEdit(next) {
++  editing = next;
++  formTitle.textContent = 'Editar prueba';
++  submitButton.textContent = 'Guardar cambios';
++  cancelButton.hidden = false;
++}
++
+ /** Sale de la edición y devuelve al formulario lo que había antes de empezarla. */
+ function stopEdit() {
+   showErrors();
+@@ -187,8 +248,67 @@ function stopEdit() {
+   formTitle.textContent = 'Registrar una prueba';
+   submitButton.textContent = 'Guardar prueba';
+   cancelButton.hidden = true;
++  saveDraft();
++}
++
++async function removeRun(run, button) {
++  button.disabled = true;
++  try {
++    await api(`/api/runs/${run.id}`, { method: 'DELETE' });
++  } catch (error) {
++    button.disabled = false;
++    say(error.message, true);
++    return;
++  }
++  const index = Math.max(0, state.runs.findIndex((item) => item.id === run.id));
++  state.runs = state.runs.filter((item) => item.id !== run.id);
++  // Si se estaba editando con cambios sin guardar, deshacer también los devuelve.
++  const isEditing = editing?.id === run.id;
++  const unsaved = isEditing && JSON.stringify(readForm()) !== editing.original ? readForm() : null;
++  removed.push({ run, index, unsaved });
++  showUndo('Prueba eliminada.');
++  if (isEditing) stopEdit();
++  say('');
++  undoButton.focus();
++  await refresh().catch((error) => say(error.message, true));
++}
++
++function showUndo(message) {
++  remember('sessionStorage', REMOVED_KEY, removed.length ? removed : null);
++  undoBar.hidden = !removed.length;
++  undoText.textContent = removed.length ? message : '';
+ }
+ 
++undoButton.addEventListener('click', async () => {
++  const { run, index, unsaved } = removed.at(-1);
++  undoButton.disabled = undoClose.disabled = true;
++  try {
++    await postJson(`/api/runs/${run.id}/restore`, { run, index });
++    removed = removed.filter((item) => item.run.id !== run.id);
++    showUndo(`Puedes recuperar ${removed.length} más.`);
++    await refresh();
++    if (unsaved) {
++      startEdit(run);
++      if (editing?.id === run.id) {
++        fillForm(unsaved);
++        saveDraft();
++      }
++    } else focusRun(run.id);
++    say(`Prueba recuperada.${filterNote(run.practice)}`);
++  } catch (error) {
++    say(error.message, true);
++    if (removed.length) undoText.textContent = error.message;
++  } finally {
++    undoButton.disabled = undoClose.disabled = false;
++  }
++});
++
++undoClose.addEventListener('click', () => {
++  removed = [];
++  showUndo('');
++  document.querySelector('#history-title').focus();
++});
++
+ /** Vuelve a la prueba en el historial o, si el filtro la oculta, al mensaje de estado. */
+ function focusRun(id) {
+   (document.querySelector(`[data-edit="${CSS.escape(id)}"]`) ?? statusLine).focus();
+@@ -236,10 +356,10 @@ form.addEventListener('submit', async (event) => {
+       showErrors();
+       // Se conservan práctica, tarea y fecha: lo normal es registrar enseguida la otra variante.
+       fillForm({ errors: 0, interventions: 0, minutes: 0, notes: '' });
++      remember('localStorage', DRAFT_KEY, null);
+     }
+     await refresh();
+-    say((id ? 'Cambios guardados.' : 'Prueba guardada.')
+-      + (hiddenByFilter(saved.practice) ? ' No aparece en el historial porque el filtro muestra otra práctica.' : ''));
++    say((id ? 'Cambios guardados.' : 'Prueba guardada.') + filterNote(saved.practice));
+     if (id) focusRun(id);
+   } catch (error) {
+     say(error.message, true);
+@@ -249,6 +369,8 @@ form.addEventListener('submit', async (event) => {
+   }
+ });
+ 
++form.addEventListener('input', saveDraft);
++
+ cancelButton.addEventListener('click', () => {
+   if (!confirmDiscard()) return;
+   const { id } = editing;
+@@ -266,5 +388,103 @@ exportButton.addEventListener('click', () => {
+   setTimeout(() => URL.revokeObjectURL(url), 10_000);
+ });
+ 
++const MAX_FILE = 5 * 1024 * 1024;
++// Los mensajes del formulario hablan de elegir en una lista; en un archivo hay que escribir el valor.
++const IMPORT_FIELDS = {
++  date: ['Fecha', 'Escribe una fecha válida, como 2026-12-24 o 24/12/2026.'],
++  practice: ['Práctica', 'Escribe el nombre de la práctica igual que en la app.'],
++  variant: ['Variante', 'Escribe «Sin» o «Con».'],
++  task: ['Tarea'],
++  passed: ['Cumplió', 'Escribe «Sí» o «No».'],
++  errors: ['Errores'],
++  interventions: ['Intervenciones'],
++  minutes: ['Minutos', 'Escribe los minutos, de 0 a 1440 y sin separador de miles.'],
++  notes: ['Notas'],
++};
++
++const sendImport = ({ rows, lossy }, confirmed) =>
++  postJson('/api/import', { runs: rows.map(({ run }) => run), lossy, confirm: confirmed });
++
++async function previewImport() {
++  const current = pendingImport;
++  const { added, repeated, errors } = await sendImport(current, false);
++  if (pendingImport !== current) return; // Entretanto se canceló o se eligió otro archivo.
++  const failures = [
++    ...current.problems,
++    ...errors.map((item) => ({
++      ...current.rows[item.index],
++      message: Object.entries(item.errors)
++        .map(([field, message]) => `${IMPORT_FIELDS[field][0]}: ${IMPORT_FIELDS[field][1] ?? message}`)
++        .join(' ')
++        + (current.rows[item.index].run.date.startsWith('##')
++          ? ' Excel guardó «####» en lugar de la fecha: ensancha esa columna y vuelve a guardar.' : ''),
++    })),
++  ].sort((a, b) => a.line - b.line);
++  importTitle.textContent = `Importar «${current.name}»`;
++  document.querySelector('#import-counts').replaceChildren(
++    el('li', {}, added === 1 ? '1 prueba nueva' : `${added} pruebas nuevas`),
++    el('li', {}, `${repeated} ${repeated === 1 ? 'repetida' : 'repetidas'}${repeated ? ' (ya en la bitácora)' : ''}`),
++    el('li', {}, `${failures.length} con errores${failures.length ? ' (sin importar)' : ''}`));
++  const list = document.querySelector('#import-errors');
++  list.hidden = !failures.length;
++  list.replaceChildren(...failures.map(({ line, row, message }) =>
++    // Una nota con saltos de línea ocupa varias líneas del archivo pero una sola fila en Excel.
++    el('li', {}, `Línea ${line}${row === line ? '' : ` (fila ${row} en Excel)`}. ${message}`)));
++  importPreview.hidden = false;
++}
++
++function closeImport() {
++  pendingImport = null;
++  importPreview.hidden = true;
++}
++
++importButton.addEventListener('click', () => importFile.click());
++
++importFile.addEventListener('change', async () => {
++  const [file] = importFile.files;
++  if (!file) return;
++  closeImport();
++  try {
++    if (file.size > MAX_FILE) throw new Error('El archivo pasa de 5 MB. Divídelo en varios e impórtalos uno a uno.');
++    const parsed = fromCsv(await file.arrayBuffer(), state.practices);
++    if (!parsed) throw new Error('Ese archivo no parece un CSV de la bitácora. Elige uno descargado con «Exportar CSV», con su fila de encabezados.');
++    if (!parsed.rows.length && !parsed.problems.length) throw new Error('Ese archivo no contiene ninguna prueba.');
++    pendingImport = { name: file.name, ...parsed };
++    say('');
++    await previewImport();
++    importTitle.focus();
++  } catch (error) {
++    closeImport();
++    say(error.message, true);
++    statusLine.focus();
++  } finally {
++    importFile.value = ''; // Permite volver a elegir el mismo archivo.
++  }
++});
++
++importConfirm.addEventListener('click', async () => {
++  importConfirm.disabled = importCancel.disabled = true;
++  try {
++    const { added } = await sendImport(pendingImport, true);
++    closeImport();
++    const before = visibleRuns().length;
++    await refresh();
++    const hidden = added - (visibleRuns().length - before);
++    say((added ? `${added} ${added === 1 ? 'prueba importada' : 'pruebas importadas'}.` : 'No había pruebas nuevas que importar.')
++      + (filter.value && hidden > 0 ? ` El filtro oculta ${hidden}: elige «Todas» para ver el historial completo.` : ''));
++  } catch (error) {
++    say(error.message, true);
++  } finally {
++    importConfirm.disabled = importCancel.disabled = false;
++    statusLine.focus();
++  }
++});
++
++importCancel.addEventListener('click', () => {
++  closeImport();
++  say('Importación cancelada. No se guardó nada.');
++  importButton.focus();
++});
++
+ form.date.value = today();
+ refresh().catch((error) => say(error.message, true));
+diff --git a/public/csv.js b/public/csv.js
+index ff2ca7d..6c50b5a 100644
+--- a/public/csv.js
++++ b/public/csv.js
+@@ -1,7 +1,10 @@
+ const COLUMNS = ['Fecha', 'Práctica', 'Variante', 'Tarea', 'Cumplió', 'Errores', 'Intervenciones', 'Minutos', 'Notas'];
+ 
+-// Excel ejecuta como fórmula el texto que empieza así; el apóstrofo hace que lo trate como texto.
+-const safeText = (text) => (/^\s*[=+\-@＝＋－＠]/.test(text) ? `'${text}` : text);
++// Excel ejecuta como fórmula el texto que empieza así, y convierte «3/4» en una fecha y «007» en 7.
++// El apóstrofo hace que lo trate como texto. Si ya había apóstrofos se suma otro, para quitar justo uno al importar.
++const GUARDED = /^'*(\s*[=+\-@＝＋－＠]|\d[\d.,:/\-\s%€eE]*$)/;
++const safeText = (text) => (GUARDED.test(text) ? `'${text}` : text);
++const originalText = (text) => (text.startsWith("'") && GUARDED.test(text) ? text.slice(1) : text);
+ const quote = (text) => (/[";\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text);
+ // Coma decimal, como en el resto de la app: con punto, Excel en español puede leer 2.5 como una fecha.
+ const decimal = (value) => String(value).replace('.', ',');
+@@ -21,3 +24,131 @@ export function toCsv(runs, practices) {
+   ]);
+   return `\uFEFF${[COLUMNS, ...rows].map((row) => `${row.map(quote).join(';')}\r\n`).join('')}`;
+ }
++
++const fold = (text) => text.normalize('NFD').replace(/\p{M}/gu, '').trim().toLowerCase();
++
++/** Separa el texto en filas de celdas. `line` es la línea del archivo donde empieza cada fila. */
++function parseRows(text, delimiter) {
++  const rows = [];
++  let cells = [];
++  let cell = '';
++  let quoted = false;
++  let line = 1;
++  let start = 1;
++  const endRow = (unclosed = false) => {
++    rows.push({ line: start, cells: [...cells, cell], unclosed });
++    cells = [];
++    cell = '';
++  };
++  for (let i = 0; i < text.length; i += 1) {
++    const char = text[i];
++    const newline = char === '\n' || (char === '\r' && text[i + 1] !== '\n');
++    if (newline) line += 1;
++    if (quoted) {
++      if (char !== '"') cell += char;
++      else if (text[i + 1] === '"') {
++        cell += '"';
++        i += 1;
++      } else quoted = false;
++    } else if (char === '"' && cell === '') quoted = true;
++    else if (char === delimiter) {
++      cells.push(cell);
++      cell = '';
++    } else if (newline) {
++      endRow();
++      start = line;
++    } else if (char !== '\r') cell += char;
++  }
++  if (quoted || cell !== '' || cells.length) endRow(quoted);
++  return rows;
++}
++
++/** Excel guarda con la codificación de Windows (o de Mac) salvo que se elija «CSV UTF-8». */
++function decodings(bytes) {
++  return ['utf-8', 'windows-1252', 'macintosh'].flatMap((encoding) => {
++    try {
++      return [{ encoding, text: new TextDecoder(encoding, { fatal: true }).decode(bytes) }];
++    } catch {
++      return [];
++    }
++  });
++}
++
++/**
++ * En países donde Excel separa con comas, abre nuestro archivo partiendo cada fila por las comas del texto
++ * y al guardar lo envuelve en otras comillas y lo rellena con comas. Esto recupera las filas originales.
++ */
++function unwrap(text) {
++  const wrapped = /^[^\r\n]*;[^\r\n]*,(\r|\n|$)/.test(text) || /^"\d{4}-\d\d-\d\d;/m.test(text);
++  if (!wrapped) return text;
++  return parseRows(text, ',').map(({ cells }) => cells.join(',').replace(/,+$/, '')).join('\n');
++}
++
++function toDate(text) {
++  const iso = text.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
++  const local = text.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/); // Así reescribe Excel las fechas.
++  const [year, month, day] = iso ? iso.slice(1) : local ? local.slice(1).reverse() : [];
++  return year ? `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}` : text;
++}
++
++function toNumber(text, delimiter) {
++  // Con coma decimal, «1.440» son mil cuatrocientos cuarenta: mejor avisar que guardar 1,44.
++  if (delimiter === ';' && /^\d+\.\d{3}$/.test(text)) return null;
++  return /^\d+([.,]\d+)?(e[+-]?\d+)?$/i.test(text) ? Number(text.replace(',', '.')) : null;
++}
++
++/**
++ * Lee lo que escribe `toCsv`, también después de pasar por Excel.
++ * Devuelve null si no es un CSV de la bitácora. Si lo es:
++ * - `rows`: { line, row, run } sin validar; lo ilegible queda como null. `row` es la fila que muestra Excel.
++ * - `problems`: { line, row, message } de las filas que no se pueden ni separar en campos.
++ * - `lossy`: la codificación no admite todos los caracteres y Excel pudo cambiar algunos por «?».
++ */
++export function fromCsv(bytes, practices) {
++  for (const { encoding, text: raw } of decodings(bytes)) {
++    for (const delimiter of [';', ',', '\t']) {
++      const text = delimiter === ';' ? unwrap(raw) : raw;
++      const header = parseRows(text.split(/[\r\n]/, 1)[0], delimiter)[0]?.cells.map(fold) ?? [];
++      const positions = COLUMNS.map((name) => header.indexOf(fold(name)));
++      if (positions.includes(-1)) continue;
++      const result = readRows(parseRows(text, delimiter), positions, header.length, delimiter, practices);
++      return { ...result, lossy: encoding !== 'utf-8' };
++    }
++  }
++  return null;
++}
++
++function readRows(parsed, positions, width, delimiter, practices) {
++  const rows = [];
++  const problems = [];
++  parsed.forEach(({ line, cells, unclosed }, index) => {
++    const row = index + 1;
++    if (index === 0 || (!unclosed && cells.every((cell) => !cell.trim()))) return;
++    if (unclosed) {
++      problems.push({ line, row, message: 'Hay unas comillas sin cerrar y no se pudo leer nada desde aquí hasta el final del archivo.' });
++      return;
++    }
++    if (cells.slice(width).some((cell) => cell.trim())) {
++      problems.push({ line, row, message: 'Tiene más columnas que el encabezado. Pon entre comillas los textos que lleven el separador.' });
++      return;
++    }
++    const [date, practice, variant, task, passed, errors, interventions, minutes, notes] =
++      positions.map((position) => cells[position] ?? ''); // Excel a veces omite las últimas celdas vacías.
++    rows.push({
++      line,
++      row,
++      run: {
++        date: toDate(date.trim()),
++        practice: practices.find((p) => fold(p.name) === fold(practice))?.id ?? null,
++        variant: fold(variant),
++        task: originalText(task),
++        passed: { si: true, no: false }[fold(passed)] ?? null,
++        errors: toNumber(errors.trim(), delimiter),
++        interventions: toNumber(interventions.trim(), delimiter),
++        minutes: toNumber(minutes.trim(), delimiter),
++        notes: originalText(notes),
++      },
++    });
++  });
++  return { rows, problems };
++}
+diff --git a/public/index.html b/public/index.html
+index 32a62f9..379c4a1 100644
+--- a/public/index.html
++++ b/public/index.html
+@@ -16,7 +16,7 @@
+   <main>
+     <section aria-labelledby="form-title" class="entry">
+       <h2 id="form-title">Registrar una prueba</h2>
+-      <form id="run-form" novalidate>
++      <form id="run-form" novalidate autocomplete="off">
+         <div class="field">
+           <label for="practice">Práctica</label>
+           <select id="practice" name="practice"></select>
+@@ -68,17 +68,33 @@
+         <div id="summary"></div>
+       </section>
+       <section aria-labelledby="history-title">
+-        <h2 id="history-title">Historial</h2>
++        <h2 id="history-title" tabindex="-1">Historial</h2>
+         <div class="history-tools">
+           <div class="field">
+             <label for="filter">Filtrar por práctica</label>
+             <select id="filter" autocomplete="off"><option value="">Todas</option></select>
+           </div>
+           <button type="button" id="export" class="quiet" disabled>Exportar CSV</button>
++          <button type="button" id="import" class="quiet">Importar CSV</button>
++          <input type="file" id="import-file" accept=".csv,text/csv" aria-label="Archivo CSV" hidden>
+         </div>
++        <section id="import-preview" class="import" aria-labelledby="import-title" hidden>
++          <h3 id="import-title" tabindex="-1"></h3>
++          <ul id="import-counts"></ul>
++          <ul id="import-errors" class="import-errors" aria-label="Líneas que no se importan" tabindex="0"></ul>
++          <div class="import-actions">
++            <button type="button" id="import-confirm" class="primary">Confirmar importación</button>
++            <button type="button" id="import-cancel" class="quiet">Cancelar importación</button>
++          </div>
++        </section>
+         <div id="history"></div>
+       </section>
+     </div>
+   </main>
++  <div id="undo-bar" class="undo" hidden>
++    <p id="undo-text" role="status"></p>
++    <button type="button" id="undo" class="primary">Deshacer</button>
++    <button type="button" id="undo-close" class="quiet">Cerrar</button>
++  </div>
+ </body>
+ </html>
+diff --git a/public/styles.css b/public/styles.css
+index 5f4ba40..3638fd6 100644
+--- a/public/styles.css
++++ b/public/styles.css
+@@ -79,6 +79,18 @@ th:first-child { text-align: left; font-weight: 400; padding-left: 0; }
+ .notes { white-space: pre-wrap; margin-top: .375rem; }
+ .variant { font-weight: 600; }
+ .variant.con { color: var(--with); }
++.import { background: var(--surface); border: 1px solid var(--line); border-radius: .5rem; padding: 1.25rem; margin-bottom: 1rem; overflow-wrap: anywhere; }
++.import ul { margin: .75rem 0; padding-left: 1.25rem; }
++.import .import-errors { max-height: 16rem; overflow-y: auto; color: var(--danger); }
++.import-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
++/* Fija abajo: se puede eliminar desde cualquier punto del historial. */
++.undo {
++  position: fixed; inset: auto 1rem 1rem; margin: 0 auto; width: fit-content;
++  display: flex; align-items: center; gap: .75rem; padding: .75rem 1rem;
++  background: var(--surface); border: 1px solid var(--control); border-radius: .5rem;
++}
++[hidden] { display: none !important; }
++body:has(.undo:not([hidden])) { padding-bottom: 8rem; }
+ @media (max-width: 52rem) {
+   main { grid-template-columns: minmax(0, 1fr); }
+ }
+diff --git a/scripts/e2e.mjs b/scripts/e2e.mjs
+index 2552c2b..c164b3b 100644
+--- a/scripts/e2e.mjs
++++ b/scripts/e2e.mjs
+@@ -14,7 +14,8 @@ mkdirSync('.verify', { recursive: true });
+ 
+ const browser = await chromium.launch();
+ try {
+-  const page = await browser.newPage({ viewport: { width: 1200, height: 900 }, locale: 'es' });
++  const context = await browser.newContext({ viewport: { width: 1200, height: 900 }, locale: 'es' });
++  const page = await context.newPage();
+   page.setDefaultTimeout(5_000); // Todo es local: si algo tarda más, es un fallo.
+   const problems = [];
+   page.on('pageerror', (error) => problems.push(error.message));
+@@ -56,6 +57,9 @@ try {
+   await page.getByText('Prueba eliminada.').waitFor();
+   await page.getByText('Faltan datos', { exact: true }).waitFor();
+   assert.equal(await page.locator('.history li').count(), 5);
++  assert.equal(dialogs.length, 0, 'eliminar no debe pedir confirmación');
++  await page.getByRole('button', { name: 'Cerrar' }).click();
++  assert.equal(await page.getByRole('button', { name: 'Deshacer' }).isVisible(), false);
+ 
+   // Editar: el borrador a medio escribir vuelve al terminar y no se crea otra prueba.
+   const items = page.locator('.history li');
+@@ -155,7 +159,152 @@ try {
+   await filter.selectOption('');
+   assert.equal(await items.count(), 5);
+ 
++  // Deshacer devuelve cada prueba a su sitio, también varias seguidas y después de recargar.
++  const stored = async () => (await (await page.request.get(new URL('/api/state', page.url()).href)).json()).runs;
++  const undo = page.getByRole('button', { name: 'Deshacer' });
++  const remove = (index) => items.nth(index).getByRole('button', { name: 'Eliminar' }).click();
++  await undo.click();
++  await page.getByText('Prueba recuperada.').waitFor();
++  assert.equal(await undo.isVisible(), false);
++  assert.equal(await items.count(), 6);
++  const full = await stored();
++  await remove(2);
++  await page.waitForFunction(() => document.querySelectorAll('.history li').length === 5);
++  await remove(2);
++  await page.waitForFunction(() => document.querySelectorAll('.history li').length === 4);
++  await page.screenshot({ path: '.verify/deshacer.png' });
++  await page.reload();
++  await undo.click();
++  await page.getByText('Puedes recuperar 1 más.').waitFor();
++  await undo.click();
++  await page.waitForFunction(() => document.querySelectorAll('.history li').length === 6);
++  assert.deepEqual(await stored(), full);
++
++  // Eliminar la prueba que se edita y deshacer devuelve también los cambios sin guardar.
++  await edit(1);
++  await task.fill('Cambio a medias');
++  await remove(1);
++  await undo.click();
++  await page.getByText('Prueba recuperada.').waitFor();
++  assert.equal(await title.textContent(), 'Editar prueba');
++  assert.equal(await task.inputValue(), 'Cambio a medias');
++
++  // Borrador: la edición y lo que había debajo sobreviven a recargar y a cerrar la página.
++  await page.getByLabel('Notas').fill('nota "a medias";\nsegunda línea');
++  await page.reload();
++  await page.getByText('Recuperamos la edición').waitFor();
++  assert.equal(await title.textContent(), 'Editar prueba');
++  assert.equal(await task.inputValue(), 'Cambio a medias');
++  assert.equal(await page.getByLabel('Notas').inputValue(), 'nota "a medias";\nsegunda línea');
++  assert.ok((await stored()).every((run) => run.task !== 'Cambio a medias'));
++  await cancel.click();
++  assert.match(dialogs.at(-1), /Descartar los cambios/);
++  const reopened = await context.newPage();
++  const fields = {
++    '#practice': '5', '#task': 'Nueva <b>a medias</b>', '#errors': '7', '#interventions': '2',
++    '#minutes': '3.5', '#date': '2026-01-31', '#notes': '=x',
++  };
++  await practice.selectOption('5');
++  await page.getByLabel('Con la práctica').check();
++  await page.getByLabel('No', { exact: true }).check();
++  for (const [selector, value] of Object.entries(fields)) if (selector !== '#practice') await page.fill(selector, value);
++  await reopened.goto(page.url());
++  await reopened.getByText('a medio escribir').waitFor();
++  for (const [selector, value] of Object.entries(fields)) assert.equal(await reopened.inputValue(selector), value);
++  assert.equal(await reopened.getByLabel('Con la práctica').isChecked(), true);
++  assert.equal(await reopened.getByLabel('No', { exact: true }).isChecked(), true);
++  await reopened.close();
++  await page.getByRole('button', { name: 'Guardar prueba' }).click();
++  await page.getByText('Prueba guardada.').waitFor();
++  await page.reload();
++  await items.first().waitFor();
++  assert.equal(await task.inputValue(), '', 'lo guardado no debe volver como borrador');
++
++  // Importar: exportar, borrar todo e importar devuelve lo mismo y en el mismo orden.
++  const preview = page.locator('#import-preview');
++  const counts = () => page.locator('#import-counts li').allTextContents();
++  const confirmImport = page.getByRole('button', { name: 'Confirmar importación' });
++  const upload = async (content, name = 'bitacora.csv') => {
++    const chooser = page.waitForEvent('filechooser');
++    await page.getByRole('button', { name: 'Importar CSV' }).click();
++    await (await chooser).setFiles({ name, mimeType: 'text/csv', buffer: Buffer.from(content) });
++  };
++  const visible = () => items.locator('> div:first-child').allInnerTexts();
++  const withoutIds = async () => (await stored()).map(({ id, ...run }) => JSON.stringify(run)).sort();
++  const before = { visible: await visible(), runs: await withoutIds() };
++  const backup = (await exportCsv()).text;
++  while (await items.count()) {
++    const left = await items.count();
++    await remove(0);
++    await page.waitForFunction((n) => document.querySelectorAll('.history li').length === n - 1, left);
++  }
++  await page.getByRole('button', { name: 'Cerrar' }).click();
++  await upload(backup);
++  await preview.waitFor();
++  assert.deepEqual(await counts(), ['7 pruebas nuevas', '0 repetidas', '0 con errores']);
++  assert.equal((await stored()).length, 0, 'la vista previa no debe guardar');
++  await page.getByRole('button', { name: 'Cancelar importación' }).click();
++  await page.getByText('Importación cancelada.').waitFor();
++  assert.equal((await stored()).length, 0);
++  await upload(backup);
++  await confirmImport.click();
++  await page.getByText('7 pruebas importadas.').waitFor();
++  assert.deepEqual(await visible(), before.visible);
++  assert.deepEqual(await withoutIds(), before.runs);
++  assert.equal((await exportCsv()).text, backup);
++
++  // El mismo archivo guardado desde Excel: Windows-1252, sin BOM y con las fechas en formato local.
++  const excel = backup.slice(1).replace(/^(\d{4})-(\d\d)-(\d\d);/gm, '$3/$2/$1;');
++  await upload(Buffer.from(excel, 'latin1'));
++  await preview.waitFor();
++  assert.match((await counts()).join('|'), /^0 pruebas nuevas\|7 repetidas.*\|0 con errores$/);
++  await confirmImport.click();
++  await page.getByText('No había pruebas nuevas').waitFor();
++  assert.equal(await items.count(), 7);
++
++  // Mezcla: los errores dicen su línea y no impiden importar el resto.
++  const [head] = backup.split('\r\n');
++  const mixed = [backup.trimEnd(),
++    '24/12/2026;Usar el modo automático;con;Buena;si;1;0;2,5;"dos\nlíneas"',
++    '2026-02-30;Nada;Con;<b>Mala</b>;Quizá;-1;0;1.440;', ''].join('\r\n');
++  const badLine = mixed.slice(0, mixed.indexOf('2026-02-30')).split('\n').length;
++  await upload(mixed, 'mezcla <i>.csv');
++  await preview.waitFor();
++  assert.match((await counts()).join('|'), /^1 prueba nueva\|7 repetidas.*\|1 con errores/);
++  assert.match(await page.locator('#import-errors').innerText(),
++    new RegExp(`Línea ${badLine} .*Fecha: .*Práctica: .*Cumplió: .*Errores: .*Minutos: `));
++  await preview.scrollIntoViewIfNeeded();
++  await page.screenshot({ path: '.verify/importar.png' });
++  await page.setViewportSize({ width: 360, height: 740 });
++  await preview.scrollIntoViewIfNeeded();
++  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'importar desborda en móvil');
++  await page.screenshot({ path: '.verify/importar-movil.png' });
++  await page.setViewportSize({ width: 1200, height: 900 });
++  // Si la bitácora cambia con la vista previa abierta, los totales se actualizan.
++  await remove(0);
++  await page.locator('#import-counts').getByText('2 pruebas nuevas').waitFor();
++  await undo.click();
++  await page.locator('#import-counts').getByText('1 prueba nueva').waitFor();
++  await filter.selectOption('1');
++  await confirmImport.click();
++  await page.getByText('1 prueba importada. El filtro oculta 1').waitFor();
++  await filter.selectOption('');
++  assert.equal(await items.count(), 8);
++
++  for (const [content, message] of [['hola', 'no parece un CSV'], [`${head}\r\n`, 'no contiene ninguna prueba']]) {
++    await upload(content);
++    await page.getByText(message).waitFor();
++    assert.equal(await preview.isVisible(), false);
++  }
++
+   await page.setViewportSize({ width: 360, height: 740 });
++  await remove(3);
++  await undo.waitFor();
++  await page.waitForFunction(() => document.querySelectorAll('.history li').length === 7);
++  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'deshacer desborda en móvil');
++  await page.screenshot({ path: '.verify/deshacer-movil.png' });
++  await undo.click();
++  await page.waitForFunction(() => document.querySelectorAll('.history li').length === 8);
+   await edit(0);
+   const box = await title.boundingBox();
+   assert.ok(box.y >= 0 && box.y < 740, 'en móvil no se ve el formulario al editar');
+diff --git a/src/import.js b/src/import.js
+new file mode 100644
+index 0000000..a1216f0
+--- /dev/null
++++ b/src/import.js
+@@ -0,0 +1,46 @@
++import { parseRun } from './runs.js';
++
++// Lo que no cabe en Windows-1252 Excel lo guarda como «?»; aquí se iguala para reconocer la misma prueba.
++const LOST = /[^\u0000-\u00ff€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ]|\?/g;
++
++/** Dos pruebas son la misma si coinciden todos sus campos, salvo lo que Excel altera al guardar. */
++function fingerprint(run, lossy) {
++  const text = (value) => {
++    const clean = String(value ?? '').replace(/\r\n?/g, '\n').trim();
++    return lossy ? clean.replace(LOST, '?').replace(/\?+/g, '?') : clean;
++  };
++  return JSON.stringify([
++    run.date, run.practice, run.variant, text(run.task), run.passed,
++    run.errors, run.interventions, Number(run.minutes).toFixed(4), text(run.notes),
++  ]);
++}
++
++/**
++ * Reparte las pruebas del archivo en nuevas, repetidas y con errores, sin guardar nada.
++ * Cuenta copias: si el archivo trae tres pruebas idénticas y ya hay una, dos son nuevas.
++ */
++export function planImport(candidates, existing, lossy = false) {
++  const available = new Map();
++  for (const run of existing) {
++    const key = fingerprint(run, lossy);
++    available.set(key, (available.get(key) ?? 0) + 1);
++  }
++  const fresh = [];
++  const errors = [];
++  let repeated = 0;
++  candidates.forEach((candidate, index) => {
++    const parsed = parseRun(candidate);
++    if (parsed.errors) {
++      errors.push({ index, errors: parsed.errors });
++      return;
++    }
++    const key = fingerprint(parsed.run, lossy);
++    const copies = available.get(key) ?? 0;
++    if (copies) {
++      available.set(key, copies - 1);
++      repeated += 1;
++    } else fresh.push(parsed.run);
++  });
++  // El archivo va de lo más reciente a lo más antiguo; la bitácora se guarda al revés.
++  return { fresh: fresh.reverse(), repeated, errors };
++}
+diff --git a/src/server.js b/src/server.js
+index 425c29c..36acc79 100644
+--- a/src/server.js
++++ b/src/server.js
+@@ -1,9 +1,11 @@
+ import { readFile } from 'node:fs/promises';
+ import http from 'node:http';
++import { planImport } from './import.js';
+ import { PRACTICES } from './practices.js';
+ import { MIN_RUNS, parseRun, summarize } from './runs.js';
+ 
+ const MAX_BODY = 16 * 1024;
++const MAX_IMPORT = 32 * 1024 * 1024; // La interfaz admite archivos de 5 MB, que ocupan más como JSON.
+ const STATIC = {
+   '/': ['index.html', 'text/html; charset=utf-8'],
+   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+@@ -24,7 +26,7 @@ const json = (res, status, body) => {
+   res.end(JSON.stringify(body));
+ };
+ 
+-async function readJson(req) {
++async function readJson(req, maxBody = MAX_BODY) {
+   // Exigir JSON impide que un formulario de otra web escriba en la bitácora.
+   if (!/^application\/json\b/.test(req.headers['content-type'] ?? '')) {
+     throw new HttpError(415, 'Envía los datos como JSON.');
+@@ -33,7 +35,7 @@ async function readJson(req) {
+   let size = 0;
+   for await (const chunk of req) {
+     size += chunk.length;
+-    if (size > MAX_BODY) throw new HttpError(413, 'Los datos son demasiado grandes.');
++    if (size > maxBody) throw new HttpError(413, 'Los datos son demasiado grandes.');
+     chunks.push(chunk);
+   }
+   try {
+@@ -63,6 +65,22 @@ async function handle(req, res, store) {
+     const { run, errors } = parseRun(await readJson(req));
+     return errors ? json(res, 422, { errors }) : json(res, 201, store.add(run));
+   }
++  if (route === 'POST /api/import') {
++    // Sin `confirm` solo cuenta. Al confirmar se vuelve a calcular, por si la bitácora cambió entretanto.
++    const body = await readJson(req, MAX_IMPORT);
++    if (!Array.isArray(body?.runs)) throw new HttpError(422, 'Faltan las pruebas que quieres importar.');
++    const { fresh, repeated, errors } = planImport(body.runs, store.list(), body.lossy === true);
++    if (body.confirm === true) store.addAll(fresh);
++    return json(res, 200, { added: fresh.length, repeated, errors });
++  }
++  const restored = pathname.match(/^\/api\/runs\/([\w-]+)\/restore$/);
++  if (req.method === 'POST' && restored) {
++    const body = await readJson(req);
++    const { run, errors } = parseRun(body?.run);
++    if (errors) return json(res, 422, { errors });
++    if (!Number.isInteger(body.index) || body.index < 0) throw new HttpError(422, 'Falta la posición de la prueba.');
++    return json(res, 200, store.restore(restored[1], run, body.index));
++  }
+   const match = pathname.match(/^\/api\/runs\/([\w-]+)$/);
+   if (req.method === 'PUT' && match) {
+     const { run, errors } = parseRun(await readJson(req));
+diff --git a/src/store.js b/src/store.js
+index c8286a6..5babddf 100644
+--- a/src/store.js
++++ b/src/store.js
+@@ -21,6 +21,17 @@ export function createStore(file) {
+       save([...runs, saved]);
+       return saved;
+     },
++    addAll(added) {
++      if (added.length) save([...runs, ...added.map((run) => ({ id: randomUUID(), ...run }))]);
++    },
++    /** Devuelve una prueba eliminada a su posición. Repetirlo no la duplica. */
++    restore(id, run, index) {
++      const existing = runs.find((item) => item.id === id);
++      if (existing) return existing;
++      const saved = { id, ...run };
++      save(runs.toSpliced(index, 0, saved));
++      return saved;
++    },
+     update(id, run) {
+       if (!runs.some((item) => item.id === id)) return null;
+       const saved = { id, ...run };
+diff --git a/test/import.test.js b/test/import.test.js
+new file mode 100644
+index 0000000..62f14bd
+--- /dev/null
++++ b/test/import.test.js
+@@ -0,0 +1,73 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { fromCsv, toCsv } from '../public/csv.js';
++import { planImport } from '../src/import.js';
++import { PRACTICES } from '../src/practices.js';
++
++const base = {
++  date: '2026-12-24', practice: 3, variant: 'sin', task: 'Tarea',
++  passed: false, errors: 1, interventions: 2, minutes: 2.5, notes: '',
++};
++const read = (text, encoding = 'utf8') => fromCsv(Buffer.from(text, encoding), PRACTICES);
++const runsOf = (parsed) => parsed.rows.map(({ run }) => run);
++const HEADER = 'Fecha;Práctica;Variante;Tarea;Cumplió;Errores;Intervenciones;Minutos;Notas';
++
++test('lo exportado vuelve idéntico, también los textos difíciles', () => {
++  const texts = ['=1+1', "'=1+1", "''=x", "'hola'", '-', '3/4', '007', "'12", 'a;"b"', '"', 'uno\ndos\n\ntres',
++    'uno\r\ndos', '<b>ñ</b> 🎉 →', 'a,b\tc', '¿Qué?', '＝1'];
++  const runs = texts.flatMap((text) => [{ ...base, task: text }, { ...base, notes: text, passed: true, variant: 'con' }]);
++  runs.push(...[0, 0.1, 1 / 3, 1e-7, 1440].map((minutes) => ({ ...base, minutes })));
++  runs.push(...PRACTICES.map(({ id }) => ({ ...base, practice: id })));
++  const parsed = read(toCsv(runs, PRACTICES));
++  assert.deepEqual(runsOf(parsed), runs);
++  assert.deepEqual(parsed.problems, []);
++  assert.equal(parsed.lossy, false);
++});
++
++test('acepta lo que guarda Excel', () => {
++  const row = '4/2/2026;Pedir objetivos, no pasos;Sin;Tarea;No;1;2;2,5';
++  const expected = [{ ...base, date: '2026-02-04' }];
++  // Sin la última celda vacía, con filas de relleno y en la codificación de Windows.
++  const parsed = read(`${HEADER}\r\n${row}\r\n;;;;;;;;\r\n`, 'latin1');
++  assert.deepEqual(runsOf(parsed), expected);
++  assert.equal(parsed.lossy, true);
++  const commas = `${HEADER.replaceAll(';', ',')}\r\n04/02/2026,"Pedir objetivos, no pasos",Sin,Tarea,No,1,2,2.5,\r\n`;
++  assert.deepEqual(runsOf(read(commas)), expected);
++});
++
++test('recupera el archivo que un Excel con separador de coma envolvió entero', () => {
++  const runs = [{ ...base, task: 'a; "b", c', notes: 'uno\ndos' }, base, { ...base, practice: 1, minutes: 3 }];
++  const lines = toCsv(runs, PRACTICES).slice(1).trimEnd().split(/\r?\n/).map((line) => line.split(','));
++  const width = Math.max(...lines.map((cells) => cells.length));
++  const saved = lines.map((cells) => Array.from({ length: width }, (_, i) => cells[i] ?? '')
++    .map((cell) => (cell.includes('"') ? `"${cell.replaceAll('"', '""')}"` : cell)).join(',')).join('\r\n');
++  assert.deepEqual(runsOf(read(saved, 'latin1')), runs);
++});
++
++test('señala la línea del archivo y la fila de Excel', () => {
++  const { rows, problems } = read(`${HEADER}\n2026-12-24;x;Sin;a;No;1;2;3;"uno\ndos"\n1;2;3;4;5;6;7;8;9;10\n2026-12-24;"abierta`);
++  assert.deepEqual(rows.map(({ line, row }) => [line, row]), [[2, 2]]);
++  assert.deepEqual(problems.map(({ line, row }) => [line, row]), [[4, 3], [5, 4]]);
++});
++
++test('no adivina números ambiguos ni acepta otros archivos', () => {
++  assert.equal(runsOf(read(`${HEADER}\n2026-12-24;x;Sin;a;No;1;2;1.440;`))[0].minutes, null);
++  assert.equal(read('a;b\n1;2'), null);
++  assert.equal(read(''), null);
++});
++
++test('cuenta copias, ignora las repetidas y separa los errores', () => {
++  const other = { ...base, task: 'Otra' };
++  const plan = planImport([other, base, base, base, { ...base, task: '' }], [base]);
++  assert.deepEqual(plan.fresh, [base, base, other]);
++  assert.equal(plan.repeated, 1);
++  assert.deepEqual(plan.errors.map(({ index, errors }) => [index, Object.keys(errors)]), [[4, ['task']]]);
++  assert.equal(planImport([other, base, base], [...plan.fresh, base]).fresh.length, 0);
++});
++
++test('reconoce una prueba aunque Excel perdiera caracteres o decimales', () => {
++  const original = { ...base, task: 'Listo 🎉 → ok', minutes: 1 / 3 };
++  const saved = { ...base, task: 'Listo ?? ? ok', minutes: 0.333333333 };
++  assert.equal(planImport([saved], [original], true).repeated, 1);
++  assert.equal(planImport([saved], [original]).repeated, 0);
++});
+diff --git a/test/server.test.js b/test/server.test.js
+index f25d72e..85de7b6 100644
+--- a/test/server.test.js
++++ b/test/server.test.js
+@@ -60,6 +60,35 @@ test('actualiza una prueba sin crear otra ni cambiar su lugar', async () => {
+   for (const item of expected) await fetch(`${base}/api/runs/${item.id}`, { method: 'DELETE' });
+ });
+ 
++test('importa solo al confirmar y restaura en su posición', async () => {
++  const send = async (path, body, type = 'application/json') => {
++    const res = await fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': type }, body: JSON.stringify(body) });
++    return { status: res.status, body: await res.json() };
++  };
++  const tasks = () => createStore(file).list().map((item) => item.task);
++  const long = 'x'.repeat(900); // Más de 16 KB en total.
++  const batch = [...Array(30).keys()].map((n) => ({ ...run, task: `T${n}`, notes: long }));
++  const runs = [...batch, { ...run, task: '' }];
++  const plan = await send('/api/import', { runs });
++  assert.deepEqual([plan.body.added, plan.body.repeated, plan.body.errors.length], [30, 0, 1]);
++  assert.deepEqual(tasks(), []);
++  await send('/api/import', { runs, confirm: true });
++  const order = batch.map((item) => item.task).reverse();
++  assert.deepEqual(tasks(), order);
++  assert.equal((await send('/api/import', { runs, confirm: true })).body.added, 0);
++  assert.equal((await send('/api/import', { runs, confirm: true }, 'text/plain')).status, 415);
++  assert.equal((await send('/api/import', {})).status, 422);
++
++  const { id, ...middle } = createStore(file).list()[10];
++  await fetch(`${base}/api/runs/${id}`, { method: 'DELETE' });
++  const path = `/api/runs/${id}/restore`;
++  assert.equal((await send(path, { run: middle, index: -1 })).status, 422);
++  assert.equal((await send(path, { run: { ...middle, task: '' }, index: 10 })).status, 422);
++  for (let i = 0; i < 2; i += 1) assert.equal((await send(path, { run: middle, index: 10 })).body.id, id);
++  assert.deepEqual(tasks(), order);
++  for (const item of createStore(file).list()) await fetch(`${base}/api/runs/${item.id}`, { method: 'DELETE' });
++});
++
+ test('rechaza peticiones inválidas', async () => {
+   assert.equal((await post('{}')).status, 422);
+   assert.equal((await post('{')).status, 400);
