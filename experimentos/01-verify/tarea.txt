@@ -1,0 +1,7 @@
+Quiero poder corregir una prueba ya registrada, filtrar el historial por práctica y exportar a CSV lo que esté filtrado.
+
+- Cada prueba del historial tiene un botón «Editar» que carga sus datos en el formulario. Al guardar se actualiza esa prueba, no se crea otra. Se puede salir con un botón «Cancelar edición».
+- El filtro es un desplegable con la etiqueta «Filtrar por práctica» y la opción «Todas».
+- «Exportar CSV» descarga un archivo separado por punto y coma que se abre bien en Excel, con sus acentos.
+
+Déjalo terminado y funcionando. No hagas commit.

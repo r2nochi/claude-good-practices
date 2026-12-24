@@ -1,0 +1,510 @@
+diff --git a/public/app.js b/public/app.js
+index e5d7e52..9a21666 100644
+--- a/public/app.js
++++ b/public/app.js
+@@ -1,4 +1,11 @@
++import { toCsv } from './csv.js';
++
+ const form = document.querySelector('#run-form');
++const formTitle = document.querySelector('#form-title');
++const submitButton = form.querySelector('[type=submit]');
++const cancelButton = document.querySelector('#cancel-edit');
++const filter = document.querySelector('#filter');
++const exportButton = document.querySelector('#export');
+ const statusLine = document.querySelector('#status');
+ const number = new Intl.NumberFormat('es', { maximumFractionDigits: 1 });
+ const percent = new Intl.NumberFormat('es', { style: 'percent', maximumFractionDigits: 0 });
+@@ -17,6 +24,11 @@ const METRICS = [
+   ['Minutos tuyos', 'minutes', number],
+ ];
+ 
++let practices = [];
++let runs = [];
++// Prueba que se está corrigiendo: { id, original, draft }. `draft` es lo que había antes en el formulario.
++let editing = null;
++
+ // Los textos del usuario entran siempre como texto, nunca como HTML.
+ function el(tag, props = {}, ...children) {
+   const node = Object.assign(document.createElement(tag), props);
+@@ -38,7 +50,10 @@ async function api(path, options) {
+   }
+   const body = response.status === 204 ? null : await response.json();
+   if (response.ok) return body;
+-  throw Object.assign(new Error(body.error ?? 'Revisa los campos marcados.'), { fields: body.errors });
++  throw Object.assign(new Error(body.error ?? 'Revisa los campos marcados.'), {
++    fields: body.errors,
++    status: response.status,
++  });
+ }
+ 
+ function today() {
+@@ -69,15 +84,63 @@ function comparison(item, minRuns) {
+     missing.length ? el('p', { className: 'muted' }, `Para decidir faltan pruebas: ${missing.join(' y ')}.`) : '');
+ }
+ 
+-function historyItem(run, practices) {
+-  const remove = el('button', { type: 'button', className: 'quiet' }, 'Eliminar');
++const readForm = () => Object.fromEntries(new FormData(form));
++
++function fillForm(values) {
++  for (const [name, value] of Object.entries(values)) form.elements[name].value = value;
++}
++
++function setEditing(next) {
++  editing = next;
++  formTitle.textContent = next ? 'Editar prueba' : 'Registrar una prueba';
++  submitButton.textContent = next ? 'Guardar cambios' : 'Guardar prueba';
++  cancelButton.hidden = !next;
++}
++
++const canDiscardChanges = () =>
++  !editing
++  || JSON.stringify(readForm()) === JSON.stringify(editing.original)
++  || confirm('¿Descartar los cambios que no has guardado en esta prueba?');
++
++function startEdit(run) {
++  if (submitButton.disabled) return;
++  if (editing?.id !== run.id) {
++    if (!canDiscardChanges()) return;
++    const draft = editing?.draft ?? readForm();
++    showErrors();
++    const { date, practice, variant, task, passed, errors, interventions, minutes, notes = '' } = run;
++    fillForm({ date, practice, variant, task, passed, errors, interventions, minutes, notes });
++    setEditing({ id: run.id, original: readForm(), draft });
++    say('');
++  }
++  formTitle.scrollIntoView({ block: 'nearest' });
++  form.task.focus();
++}
++
++/** Sale de la edición y devuelve al formulario lo que tenía antes de empezarla. */
++function endEdit() {
++  showErrors();
++  fillForm(editing.draft);
++  setEditing(null);
++}
++
++function historyItem(run) {
++  const edit = el('button', { type: 'button', className: 'quiet' }, 'Editar');
++  edit.setAttribute('aria-label', `Editar la prueba «${run.task}»`);
++  edit.dataset.edit = run.id;
++  edit.addEventListener('click', () => startEdit(run));
++  const remove = el('button', { type: 'button', className: 'quiet danger' }, 'Eliminar');
+   remove.setAttribute('aria-label', `Eliminar la prueba «${run.task}»`);
+   remove.addEventListener('click', async () => {
+     if (!confirm(`¿Eliminar la prueba «${run.task}»? No se puede deshacer.`)) return;
+     try {
+       await api(`/api/runs/${run.id}`, { method: 'DELETE' });
++      const wasEditing = editing?.id === run.id;
++      if (wasEditing) setEditing(null);
+       await refresh();
+-      say('Prueba eliminada.');
++      say(wasEditing
++        ? 'Prueba eliminada. Sus datos siguen en el formulario por si quieres guardarlos como prueba nueva.'
++        : 'Prueba eliminada.');
+     } catch (error) {
+       say(error.message, true);
+     }
+@@ -95,25 +158,44 @@ function historyItem(run, practices) {
+       el('p', { className: 'muted' },
+         `${practices.find((p) => p.id === run.practice)?.name}, ${dateFormat.format(new Date(run.date))}`),
+       run.notes ? el('p', { className: 'notes' }, run.notes) : ''),
+-    remove);
++    el('div', { className: 'actions' }, edit, remove));
++}
++
++const empty = (text) => el('p', { className: 'muted' }, text);
++
++function visibleRuns() {
++  // Lo último registrado primero, también entre pruebas del mismo día.
++  return runs
++    .filter((run) => !filter.value || run.practice === Number(filter.value))
++    .reverse()
++    .sort((a, b) => b.date.localeCompare(a.date));
++}
++
++function renderHistory() {
++  const visible = visibleRuns();
++  exportButton.disabled = !visible.length;
++  document.querySelector('#history').replaceChildren(
++    visible.length
++      ? el('ul', { className: 'history' }, ...visible.map(historyItem))
++      : empty(runs.length
++        ? 'No hay pruebas de esta práctica. Elige «Todas» para ver el resto.'
++        : 'Todavía no hay pruebas.'));
+ }
+ 
+ async function refresh() {
+-  const { practices, minRuns, runs, summary } = await api('/api/state');
++  const state = await api('/api/state');
++  const { minRuns, summary } = state;
++  ({ practices, runs } = state);
+   if (!form.practice.options.length) {
+-    form.practice.append(...practices.map((p) => el('option', { value: p.id }, `${p.id}. ${p.name}`)));
++    for (const select of [form.practice, filter]) {
++      select.append(...practices.map((p) => el('option', { value: p.id }, `${p.id}. ${p.name}`)));
++    }
+   }
+-  const empty = (text) => el('p', { className: 'muted' }, text);
+   document.querySelector('#summary').replaceChildren(
+     ...(summary.length
+       ? summary.map((item) => comparison(item, minRuns))
+       : [empty('Guarda tu primera prueba para empezar a comparar.')]));
+-  // Lo último registrado primero, también entre pruebas del mismo día.
+-  const ordered = [...runs].reverse().sort((a, b) => b.date.localeCompare(a.date));
+-  document.querySelector('#history').replaceChildren(
+-    ordered.length
+-      ? el('ul', { className: 'history' }, ...ordered.map((run) => historyItem(run, practices)))
+-      : empty('Todavía no hay pruebas.'));
++  renderHistory();
+ }
+ 
+ function showErrors(fields = {}) {
+@@ -136,12 +218,13 @@ const toNumber = (value) => (value.trim() === '' ? null : Number(value));
+ 
+ form.addEventListener('submit', async (event) => {
+   event.preventDefault();
+-  const data = Object.fromEntries(new FormData(form));
+-  const button = form.querySelector('[type=submit]');
+-  button.disabled = true;
++  const data = readForm();
++  const target = editing;
++  submitButton.disabled = true;
++  cancelButton.disabled = true;
+   try {
+-    await api('/api/runs', {
+-      method: 'POST',
++    const saved = await api(target ? `/api/runs/${target.id}` : '/api/runs', {
++      method: target ? 'PUT' : 'POST',
+       headers: { 'content-type': 'application/json' },
+       body: JSON.stringify({
+         ...data,
+@@ -152,19 +235,48 @@ form.addEventListener('submit', async (event) => {
+         minutes: toNumber(data.minutes),
+       }),
+     });
+-    showErrors();
+-    // Se conservan práctica, tarea y fecha: lo normal es registrar enseguida la otra variante.
+-    for (const name of ['errors', 'interventions', 'minutes']) form.elements[name].value = '0';
+-    form.notes.value = '';
++    if (target) {
++      endEdit();
++    } else {
++      showErrors();
++      // Se conservan práctica, tarea y fecha: lo normal es registrar enseguida la otra variante.
++      fillForm({ errors: '0', interventions: '0', minutes: '0', notes: '' });
++    }
+     await refresh();
+-    say('Prueba guardada.');
++    const hidden = !visibleRuns().some((run) => run.id === saved.id);
++    say((target ? 'Cambios guardados.' : 'Prueba guardada.')
++      + (hidden ? ' El filtro del historial oculta esta prueba.' : ''));
+   } catch (error) {
++    if (target && error.status === 404) {
++      // La borraron desde otra pestaña: lo escrito se queda y se puede guardar como prueba nueva.
++      setEditing(null);
++      await refresh().catch(() => {});
++      error.message = 'Esa prueba ya no existe. Pulsa «Guardar prueba» para registrar estos datos como una nueva.';
++    }
+     say(error.message, true);
+     showErrors(error.fields);
+   } finally {
+-    button.disabled = false;
++    submitButton.disabled = false;
++    cancelButton.disabled = false;
+   }
+ });
+ 
++cancelButton.addEventListener('click', () => {
++  if (!canDiscardChanges()) return;
++  const { id } = editing;
++  endEdit();
++  say('');
++  (document.querySelector(`[data-edit="${id}"]`) ?? form.task).focus();
++});
++
++filter.addEventListener('change', renderHistory);
++
++exportButton.addEventListener('click', () => {
++  const url = URL.createObjectURL(new Blob([toCsv(visibleRuns(), practices)], { type: 'text/csv;charset=utf-8' }));
++  const suffix = filter.value ? `-practica-${filter.value}` : '';
++  el('a', { href: url, download: `bitacora${suffix}-${today()}.csv` }).click();
++  setTimeout(() => URL.revokeObjectURL(url), 1000);
++});
++
+ form.date.value = today();
+ refresh().catch((error) => say(error.message, true));
+diff --git a/public/csv.js b/public/csv.js
+new file mode 100644
+index 0000000..19447cc
+--- /dev/null
++++ b/public/csv.js
+@@ -0,0 +1,28 @@
++const HEADER = ['Fecha', 'Práctica', 'Variante', 'Tarea', 'Cumplió', 'Errores', 'Intervenciones', 'Minutos', 'Notas'];
++
++// Una hoja de cálculo ejecuta como fórmula lo que empieza así, aunque vaya entre comillas.
++const FORMULA = /^\s*[=+\-@＝＋－＠]/;
++
++const text = (value) => {
++  const safe = FORMULA.test(value) ? `'${value}` : value;
++  return `"${safe.replaceAll('"', '""')}"`;
++};
++// Donde Excel separa columnas con punto y coma, los decimales llevan coma.
++const decimal = (value) => String(value).replace('.', ',');
++
++/** CSV para Excel en español: BOM para los acentos, punto y coma y saltos CRLF. */
++export function toCsv(runs, practices) {
++  const names = new Map(practices.map(({ id, name }) => [id, name]));
++  const rows = runs.map((run) => [
++    run.date,
++    text(names.get(run.practice) ?? String(run.practice)),
++    run.variant === 'con' ? 'Con' : 'Sin',
++    text(run.task),
++    run.passed ? 'Sí' : 'No',
++    run.errors,
++    run.interventions,
++    decimal(run.minutes),
++    text(run.notes ?? ''),
++  ]);
++  return `\uFEFF${[HEADER, ...rows].map((row) => `${row.join(';')}\r\n`).join('')}`;
++}
+diff --git a/public/index.html b/public/index.html
+index 8e071ca..a33d943 100644
+--- a/public/index.html
++++ b/public/index.html
+@@ -58,6 +58,7 @@
+           <textarea id="notes" name="notes" rows="3" maxlength="1000"></textarea>
+         </div>
+         <button type="submit" class="primary">Guardar prueba</button>
++        <button type="button" id="cancel-edit" class="quiet" hidden>Cancelar edición</button>
+       </form>
+     </section>
+     <div class="results">
+@@ -68,6 +69,13 @@
+       </section>
+       <section aria-labelledby="history-title">
+         <h2 id="history-title">Historial</h2>
++        <div class="history-tools">
++          <div class="field">
++            <label for="filter">Filtrar por práctica</label>
++            <select id="filter"><option value="">Todas</option></select>
++          </div>
++          <button type="button" id="export" class="quiet" disabled>Exportar CSV</button>
++        </div>
+         <div id="history"></div>
+       </section>
+     </div>
+diff --git a/public/styles.css b/public/styles.css
+index 26e7090..5260158 100644
+--- a/public/styles.css
++++ b/public/styles.css
+@@ -51,7 +51,8 @@ button { min-height: 2.5rem; padding: .4rem .9rem; border-radius: .375rem; borde
+ button:disabled { opacity: .6; cursor: default; }
+ .primary { background: var(--with); color: var(--on-with); font-weight: 600; }
+ .quiet { background: none; border-color: var(--line); color: var(--muted); }
+-.quiet:hover { border-color: var(--danger); color: var(--danger); }
++.quiet:hover:enabled { border-color: var(--control); color: var(--ink); }
++.quiet.danger:hover:enabled { border-color: var(--danger); color: var(--danger); }
+ :focus-visible { outline: 2px solid var(--with); outline-offset: 2px; }
+ .results { display: grid; gap: 2rem; }
+ #status:empty { display: none; }
+@@ -68,9 +69,12 @@ th, td { padding: .4rem .6rem; text-align: right; border-top: 1px solid var(--li
+ thead th { border-top: 0; color: var(--muted); font-size: .875rem; }
+ th:first-child { text-align: left; font-weight: 400; padding-left: 0; }
+ .with { background: var(--with-bg); color: var(--with); font-weight: 600; }
++.history-tools { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: .75rem 1rem; margin-bottom: 1rem; }
++.history-tools .field { flex: 0 1 20rem; min-width: 0; }
+ .history { list-style: none; margin: 0; padding: 0; }
+ .history li { display: flex; justify-content: space-between; align-items: start; gap: 1rem; padding: 1rem 0; border-top: 1px solid var(--line); }
+ .history li > div { min-width: 0; overflow-wrap: anywhere; }
++.history .actions { display: flex; flex: none; gap: .5rem; }
+ .task { font-weight: 600; }
+ .notes { white-space: pre-wrap; margin-top: .375rem; }
+ .variant { font-weight: 600; }
+@@ -78,3 +82,6 @@ th:first-child { text-align: left; font-weight: 400; padding-left: 0; }
+ @media (max-width: 52rem) {
+   main { grid-template-columns: minmax(0, 1fr); }
+ }
++@media (max-width: 30rem) {
++  .history li { flex-direction: column; }
++}
+diff --git a/scripts/e2e.mjs b/scripts/e2e.mjs
+index 6211820..e11c372 100644
+--- a/scripts/e2e.mjs
++++ b/scripts/e2e.mjs
+@@ -1,6 +1,6 @@
+ // Recorre la app real en un navegador, con datos temporales. Deja capturas en .verify/.
+ import assert from 'node:assert/strict';
+-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
++import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
+ import { chromium } from 'playwright';
+@@ -46,10 +46,62 @@ try {
+   assert.equal(await page.locator('.history img').count(), 0);
+   await page.screenshot({ path: '.verify/escritorio.png', fullPage: true });
+ 
++  // Editar: carga los datos, actualiza la misma prueba y devuelve el borrador que había.
++  const task = page.getByLabel('Tarea', { exact: true });
++  const history = page.locator('.history li');
++  await task.fill('Borrador sin guardar');
++  await page.getByRole('button', { name: 'Editar' }).first().click();
++  assert.equal(await task.inputValue(), 'Corregir el total con cupones');
++  assert.equal(await page.getByLabel('Errores').inputValue(), '2');
++  assert.ok(await page.getByLabel('Con la práctica').isChecked());
++  await task.fill('No debe guardarse');
++  await page.getByRole('button', { name: 'Cancelar edición' }).click();
++  assert.equal(await task.inputValue(), 'Borrador sin guardar');
++  assert.equal(await page.getByText('No debe guardarse').count(), 0);
++
++  await page.getByRole('button', { name: 'Editar' }).first().click();
++  await task.fill('');
++  await page.getByRole('button', { name: 'Guardar cambios' }).click();
++  await page.getByText('Describe la tarea').waitFor();
++  await task.fill('=1+1; revisión');
++  await page.getByLabel('Práctica', { exact: true }).selectOption('2');
++  await page.getByLabel('Minutos').fill('2.5');
++  await page.getByLabel('Notas').fill('Añadí "comillas"\ny otra línea');
++  await page.screenshot({ path: '.verify/edicion.png', fullPage: true });
++  await page.getByRole('button', { name: 'Guardar cambios' }).click();
++  await page.getByText('Cambios guardados.').waitFor();
++  assert.equal(await history.count(), 6);
++  assert.equal(await task.inputValue(), 'Borrador sin guardar');
++  assert.ok(await page.getByRole('button', { name: 'Cancelar edición' }).isHidden());
++
++  // Filtrar y exportar solo lo filtrado.
++  const filter = page.getByLabel('Filtrar por práctica');
++  const exportCsv = async () => {
++    const download = page.waitForEvent('download');
++    await page.getByRole('button', { name: 'Exportar CSV' }).click();
++    return readFileSync(await (await download).path(), 'utf8');
++  };
++  await filter.selectOption('3');
++  await page.getByText('No hay pruebas de esta práctica.').waitFor();
++  assert.ok(await page.getByRole('button', { name: 'Exportar CSV' }).isDisabled());
++  await filter.selectOption('2');
++  assert.equal(await history.count(), 1);
++  const csv = await exportCsv();
++  assert.ok(csv.startsWith('\uFEFFFecha;Práctica;'));
++  assert.ok(csv.includes(`;"Dar contexto en el repo";Con;"'=1+1; revisión";Sí;2;0;2,5;"Añadí ""comillas""\ny otra línea"\r\n`), csv);
++  assert.equal(csv.split('\r\n').length, 3);
++  await filter.selectOption({ label: 'Todas' });
++  assert.equal(await history.count(), 6);
++  assert.equal((await exportCsv()).split('\r\n').length, 8);
++
++  // Eliminar la prueba que se está editando no pierde lo escrito.
++  await page.getByRole('button', { name: 'Editar' }).first().click();
+   await page.getByRole('button', { name: 'Eliminar' }).first().click();
+   await page.getByText('Prueba eliminada.').waitFor();
+   await page.getByText('Faltan datos', { exact: true }).waitFor();
+-  assert.equal(await page.locator('.history li').count(), 5);
++  assert.equal(await history.count(), 5);
++  assert.equal(await task.inputValue(), '=1+1; revisión');
++  assert.ok(await page.getByRole('button', { name: 'Guardar prueba' }).isVisible());
+ 
+   await page.setViewportSize({ width: 360, height: 740 });
+   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'desborda en móvil');
+diff --git a/src/server.js b/src/server.js
+index a27faff..7afe647 100644
+--- a/src/server.js
++++ b/src/server.js
+@@ -7,6 +7,7 @@ const MAX_BODY = 16 * 1024;
+ const STATIC = {
+   '/': ['index.html', 'text/html; charset=utf-8'],
+   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
++  '/csv.js': ['csv.js', 'text/javascript; charset=utf-8'],
+   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
+ };
+ const LOCAL_HOST = /^(localhost|127\.0\.0\.1)(:\d+)?$/;
+@@ -63,6 +64,13 @@ async function handle(req, res, store) {
+     return errors ? json(res, 422, { errors }) : json(res, 201, store.add(run));
+   }
+   const match = pathname.match(/^\/api\/runs\/([\w-]+)$/);
++  if (req.method === 'PUT' && match) {
++    const { run, errors } = parseRun(await readJson(req));
++    if (errors) return json(res, 422, { errors });
++    const saved = store.update(match[1], run);
++    if (!saved) throw new HttpError(404, 'Ese registro ya no existe.');
++    return json(res, 200, saved);
++  }
+   if (req.method === 'DELETE' && match) {
+     if (!store.remove(match[1])) throw new HttpError(404, 'Ese registro ya no existe.');
+     res.writeHead(204);
+diff --git a/src/store.js b/src/store.js
+index 0ced300..eaba034 100644
+--- a/src/store.js
++++ b/src/store.js
+@@ -21,6 +21,13 @@ export function createStore(file) {
+       save([...runs, saved]);
+       return saved;
+     },
++    update(id, run) {
++      const current = runs.find((item) => item.id === id);
++      if (!current) return null;
++      const saved = { ...current, ...run };
++      save(runs.map((item) => (item === current ? saved : item)));
++      return saved;
++    },
+     remove(id) {
+       const next = runs.filter((run) => run.id !== id);
+       if (next.length === runs.length) return false;
+diff --git a/test/csv.test.js b/test/csv.test.js
+new file mode 100644
+index 0000000..f64f863
+--- /dev/null
++++ b/test/csv.test.js
+@@ -0,0 +1,25 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { toCsv } from '../public/csv.js';
++
++const run = {
++  date: '2026-12-24', practice: 1, variant: 'sin', task: 'Tarea',
++  passed: false, errors: 1, interventions: 2, minutes: 2.5, notes: '',
++};
++const row = (extra) => toCsv([{ ...run, ...extra }], [{ id: 1, name: 'Revisión' }]).split('\r\n')[1];
++
++test('empieza con BOM y usa punto y coma, con coma decimal', () => {
++  assert.ok(toCsv([], []).startsWith('\uFEFFFecha;Práctica;'));
++  assert.equal(row(), '2026-12-24;"Revisión";Sin;"Tarea";No;1;2;2,5;""');
++});
++
++test('protege separadores, comillas y saltos de línea', () => {
++  assert.ok(row({ notes: 'a;"b"\nc' }).endsWith(';"a;""b""\nc"'));
++});
++
++test('no deja que un texto se interprete como fórmula', () => {
++  for (const start of ['=', '+', '-', '@', '＝', '\t=']) {
++    assert.ok(row({ task: `${start}1+1` }).includes(`;"'${start}1+1";`), start);
++  }
++  assert.ok(row({ task: 'a=b' }).includes(';"a=b";'));
++});
+diff --git a/test/server.test.js b/test/server.test.js
+index 4a6a086..711fb08 100644
+--- a/test/server.test.js
++++ b/test/server.test.js
+@@ -41,6 +41,24 @@ test('guarda en disco, resume y elimina', async () => {
+   assert.deepEqual(createStore(file).list(), []);
+ });
+ 
++test('corrige una prueba sin crear otra ni cambiarla de sitio', async () => {
++  const first = await (await post(JSON.stringify(run))).json();
++  const second = await (await post(JSON.stringify(run))).json();
++  const put = (id, body) => fetch(`${base}/api/runs/${id}`, {
++    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
++  });
++  const updated = await put(first.id, { ...run, id: 'otro', task: 'Corregida', practice: 2 });
++  assert.equal(updated.status, 200);
++  const expected = [{ ...first, task: 'Corregida', practice: 2 }, second];
++  assert.deepEqual(await updated.json(), expected[0]);
++  const invalid = await put(first.id, { ...run, task: '' });
++  assert.equal(invalid.status, 422);
++  assert.deepEqual(Object.keys((await invalid.json()).errors), ['task']);
++  assert.equal((await put('no-existe', run)).status, 404);
++  assert.deepEqual(createStore(file).list(), expected);
++  for (const { id } of expected) await fetch(`${base}/api/runs/${id}`, { method: 'DELETE' });
++});
++
+ test('rechaza peticiones inválidas', async () => {
+   assert.equal((await post('{}')).status, 422);
+   assert.equal((await post('{')).status, 400);
