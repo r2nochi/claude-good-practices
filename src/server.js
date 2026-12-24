@@ -7,6 +7,7 @@ const MAX_BODY = 16 * 1024;
 const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/csv.js': ['csv.js', 'text/javascript; charset=utf-8'],
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
 };
 const LOCAL_HOST = /^(localhost|127\.0\.0\.1)(:\d+)?$/;
@@ -63,6 +64,13 @@ async function handle(req, res, store) {
     return errors ? json(res, 422, { errors }) : json(res, 201, store.add(run));
   }
   const match = pathname.match(/^\/api\/runs\/([\w-]+)$/);
+  if (req.method === 'PUT' && match) {
+    const { run, errors } = parseRun(await readJson(req));
+    if (errors) return json(res, 422, { errors });
+    const saved = store.update(match[1], run);
+    if (!saved) throw new HttpError(404, 'Esa prueba ya no existe. Copia lo que necesites y cancela la edición.');
+    return json(res, 200, saved);
+  }
   if (req.method === 'DELETE' && match) {
     if (!store.remove(match[1])) throw new HttpError(404, 'Ese registro ya no existe.');
     res.writeHead(204);

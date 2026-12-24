@@ -41,6 +41,25 @@ test('guarda en disco, resume y elimina', async () => {
   assert.deepEqual(createStore(file).list(), []);
 });
 
+test('actualiza una prueba sin crear otra ni cambiar su lugar', async () => {
+  const put = (id, body, type = 'application/json') =>
+    fetch(`${base}/api/runs/${id}`, { method: 'PUT', headers: { 'content-type': type }, body });
+  const { id } = await (await post(JSON.stringify(run))).json();
+  const other = await (await post(JSON.stringify(run))).json();
+  const updated = await put(id, JSON.stringify({ ...run, id: 'otro', task: 'Corregida', errors: 2 }));
+  assert.equal(updated.status, 200);
+  const expected = [{ id, ...run, task: 'Corregida', errors: 2 }, other];
+  assert.deepEqual(createStore(file).list(), expected);
+
+  const invalid = await put(id, JSON.stringify({ ...run, task: '' }));
+  assert.equal(invalid.status, 422);
+  assert.deepEqual(Object.keys((await invalid.json()).errors), ['task']);
+  assert.equal((await put(id, JSON.stringify(run), 'text/plain')).status, 415);
+  assert.equal((await put('no-existe', JSON.stringify(run))).status, 404);
+  assert.deepEqual(createStore(file).list(), expected);
+  for (const item of expected) await fetch(`${base}/api/runs/${item.id}`, { method: 'DELETE' });
+});
+
 test('rechaza peticiones inválidas', async () => {
   assert.equal((await post('{}')).status, 422);
   assert.equal((await post('{')).status, 400);

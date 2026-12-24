@@ -21,6 +21,12 @@ export function createStore(file) {
       save([...runs, saved]);
       return saved;
     },
+    update(id, run) {
+      if (!runs.some((item) => item.id === id)) return null;
+      const saved = { id, ...run };
+      save(runs.map((item) => (item.id === id ? saved : item)));
+      return saved;
+    },
     remove(id) {
       const next = runs.filter((run) => run.id !== id);
       if (next.length === runs.length) return false;

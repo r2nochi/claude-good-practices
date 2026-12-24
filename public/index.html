@@ -58,16 +58,24 @@
           <textarea id="notes" name="notes" rows="3" maxlength="1000"></textarea>
         </div>
         <button type="submit" class="primary">Guardar prueba</button>
+        <button type="button" id="cancel-edit" class="quiet" hidden>Cancelar edición</button>
       </form>
     </section>
     <div class="results">
-      <p id="status" role="status"></p>
+      <p id="status" role="status" tabindex="-1"></p>
       <section aria-labelledby="summary-title">
         <h2 id="summary-title">Comparación</h2>
         <div id="summary"></div>
       </section>
       <section aria-labelledby="history-title">
         <h2 id="history-title">Historial</h2>
+        <div class="history-tools">
+          <div class="field">
+            <label for="filter">Filtrar por práctica</label>
+            <select id="filter" autocomplete="off"><option value="">Todas</option></select>
+          </div>
+          <button type="button" id="export" class="quiet" disabled>Exportar CSV</button>
+        </div>
         <div id="history"></div>
       </section>
     </div>

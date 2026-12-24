@@ -34,4 +34,4 @@ Hipótesis para la siguiente prueba: importa más que exista una forma de verifi
 npm ci && ./experimentos/01-verify/lanzar.sh con 2
 ```
 
-Los cambios de cada sesión están en [`sin-1.patch`](sin-1.patch) y [`con-1.patch`](con-1.patch). No se han aplicado a la app.
+Los cambios de cada sesión están en [`sin-1.patch`](sin-1.patch) y [`con-1.patch`](con-1.patch). Después del experimento se aplicó a la app el de la sesión con skill.
