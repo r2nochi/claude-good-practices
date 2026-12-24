@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bitácora de prácticas</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Bitácora de prácticas</h1>
+    <p>Haz la misma tarea sin y con una práctica. Quédate con las que de verdad ayudan.</p>
+  </header>
+  <main>
+    <section aria-labelledby="form-title" class="entry">
+      <h2 id="form-title">Registrar una prueba</h2>
+      <form id="run-form" novalidate>
+        <div class="field">
+          <label for="practice">Práctica</label>
+          <select id="practice" name="practice"></select>
+        </div>
+        <fieldset>
+          <legend>Variante</legend>
+          <label><input type="radio" name="variant" value="sin" checked> Sin la práctica</label>
+          <label><input type="radio" name="variant" value="con"> Con la práctica</label>
+        </fieldset>
+        <div class="field">
+          <label for="task">Tarea</label>
+          <input id="task" name="task" maxlength="200" autocomplete="off">
+        </div>
+        <fieldset>
+          <legend>¿Cumplió lo pedido?</legend>
+          <label><input type="radio" name="passed" value="true" checked> Sí</label>
+          <label><input type="radio" name="passed" value="false"> No</label>
+        </fieldset>
+        <div class="numbers">
+          <div class="field">
+            <label for="errors">Errores</label>
+            <input id="errors" name="errors" type="number" min="0" max="999" step="1" value="0">
+          </div>
+          <div class="field">
+            <label for="interventions">Intervenciones</label>
+            <input id="interventions" name="interventions" type="number" min="0" max="999" step="1" value="0">
+          </div>
+          <div class="field">
+            <label for="minutes">Minutos</label>
+            <input id="minutes" name="minutes" type="number" min="0" max="1440" step="any" value="0">
+          </div>
+        </div>
+        <div class="field">
+          <label for="date">Fecha</label>
+          <input id="date" name="date" type="date">
+        </div>
+        <div class="field">
+          <label for="notes">Notas <span class="muted">(opcional)</span></label>
+          <textarea id="notes" name="notes" rows="3" maxlength="1000"></textarea>
+        </div>
+        <button type="submit" class="primary">Guardar prueba</button>
+      </form>
+    </section>
+    <div class="results">
+      <p id="status" role="status"></p>
+      <section aria-labelledby="summary-title">
+        <h2 id="summary-title">Comparación</h2>
+        <div id="summary"></div>
+      </section>
+      <section aria-labelledby="history-title">
+        <h2 id="history-title">Historial</h2>
+        <div id="history"></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
