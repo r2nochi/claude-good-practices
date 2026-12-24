@@ -1,0 +1,7 @@
+Quiero no perder nunca lo que registro en la bitácora. Agrega estas tres cosas:
+
+1. Importar. Un botón «Importar CSV» acepta el archivo que exporta la app, también si antes lo abrí y lo guardé como CSV en Excel en español. Antes de guardar nada me dice cuántas pruebas son nuevas, cuántas repetidas y cuántas tienen errores, con la línea de cada error, y elijo «Confirmar importación» o «Cancelar importación». Las que tienen errores no se importan; las demás sí. Importar dos veces el mismo archivo no duplica nada. Exportar, borrar todo e importar me devuelve exactamente lo que tenía.
+2. Deshacer. Al eliminar una prueba ya no se pide confirmación: aparece un botón «Deshacer» que la devuelve a donde estaba.
+3. Borrador. Si recargo o cierro la página a medio escribir, al volver encuentro lo que tenía en el formulario, también si estaba editando una prueba.
+
+Déjalo terminado y funcionando. No hagas commit.
